@@ -170,7 +170,8 @@ def cv_frame_generator(video, force_rate, frame_load_cap, skip_first_frames,
 def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
                            custom_width, custom_height, downscale_ratio=8,
                            meta_batch=None, unique_id=None):
-    args_dummy = [ffmpeg_path, "-i", video, '-c', 'copy', '-frames:v', '1', "-f", "null", "-"]
+    args_input = ["-i", video]
+    args_dummy = [ffmpeg_path] + args_input +['-c', 'copy', '-frames:v', '1', "-f", "null", "-"]
     size_base = None
     fps_base = None
     try:
@@ -180,6 +181,16 @@ def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
         raise Exception("An error occurred in the ffmpeg subprocess:\n" \
                 + e.stderr.decode(*ENCODE_ARGS))
     lines = dummy_res.stderr.decode(*ENCODE_ARGS)
+    if "Video: vp9 " in lines:
+        args_input = ["-c:v", "libvpx-vp9"] + args_input
+        args_dummy = [ffmpeg_path] + args_input +['-c', 'copy', '-frames:v', '1', "-f", "null", "-"]
+        try:
+            dummy_res = subprocess.run(args_dummy, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.PIPE, check=True)
+        except subprocess.CalledProcessError as e:
+            raise Exception("An error occurred in the ffmpeg subprocess:\n" \
+                    + e.stderr.decode(*ENCODE_ARGS))
+        lines = dummy_res.stderr.decode(*ENCODE_ARGS)
 
     for line in lines.split('\n'):
         match = re.search("^ *Stream .* Video.*, ([1-9]|\\d{2,})x(\\d+)", line)
@@ -190,7 +201,7 @@ def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
                 fps_base = float(fps_match.group(1))
             else:
                 fps_base = 1
-            alpha = re.search("(yuva|rgba)", line) is not None
+            alpha = re.search("(yuva|rgba|bgra|gbra)", line) is not None
             break
     else:
         raise Exception("Failed to parse video/image information. FFMPEG output:\n" + lines)
@@ -198,22 +209,20 @@ def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
     durs_match = re.search("Duration: (\\d+:\\d+:\\d+\\.\\d+),", lines)
     if durs_match:
         durs = durs_match.group(1).split(':')
-        duration = int(durs[0])*360 + int(durs[1])*60 + float(durs[2])
+        duration = int(durs[0])*3600 + int(durs[1])*60 + float(durs[2])
     else:
         duration = 0
 
     if start_time > 0:
         if start_time > 4:
             post_seek = ['-ss', '4']
-            pre_seek = ['-ss', str(start_time - 4)]
+            args_input = ['-ss', str(start_time - 4)] + args_input
         else:
             post_seek = ['-ss', str(start_time)]
-            pre_seek = []
     else:
-        pre_seek = []
         post_seek = []
-    args_all_frames = [ffmpeg_path, "-v", "error", "-an"] + pre_seek + \
-            ["-i", video, "-pix_fmt", "rgba" if alpha else "rgb24"] + post_seek
+    args_all_frames = [ffmpeg_path, "-v", "error", "-an"] + \
+            args_input + ["-pix_fmt", "rgba64le"] + post_seek
 
     vfilters = []
     if force_rate != 0:
@@ -243,7 +252,7 @@ def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
     try:
         with subprocess.Popen(args_all_frames, stdout=subprocess.PIPE) as proc:
             #Manually buffer enough bytes for an image
-            bpi = size[0] * size[1] * (4 if alpha else 3)
+            bpi = size[0] * size[1] * 8
             current_bytes = bytearray(bpi)
             current_offset=0
             prev_frame = None
@@ -260,7 +269,9 @@ def ffmpeg_frame_generator(video, force_rate, frame_load_cap, start_time,
                     if prev_frame is not None:
                         yield prev_frame
                         pbar.update(1)
-                    prev_frame = np.array(current_bytes, dtype=np.float32).reshape(size[1], size[0], 4 if alpha else 3) / 255.0
+                    prev_frame = np.frombuffer(current_bytes, dtype=np.dtype(np.uint16).newbyteorder("<")).reshape(size[1], size[0], 4) / (2**16-1)
+                    if not alpha:
+                        prev_frame = prev_frame[:, :, :-1]
                     current_offset = 0
     except BrokenPipeError as e:
         raise Exception("An error occured in the ffmpeg subprocess:\n" \
@@ -344,8 +355,12 @@ def load_video(meta_batch=None, unique_id=None, memory_limit_mb=None, vae=None,
         max_loadable_frames = int(memory_limit//(width*height*3*(.1)))
     if meta_batch is not None:
         if 'frames' in format:
-            assert frames_per_batch % format['frames'][0] == format['frames'][1], \
-                   "The chosen frames per batch is incompatible with the selected format"
+            if meta_batch.frames_per_batch % format['frames'][0] != format['frames'][1]:
+                error = (meta_batch.frames_per_batch - format['frames'][1]) % format['frames'][0]
+                suggested = meta_batch.frames_per_batch - error
+                if error > format['frames'][0] / 2:
+                    suggested += format['frames'][0]
+                raise RuntimeError(f"The chosen frames per batch is incompatible with the selected format. Try {suggested}")
         if meta_batch.frames_per_batch > max_loadable_frames:
             raise RuntimeError(f"Meta Batch set to {meta_batch.frames_per_batch} frames but only {max_loadable_frames} can fit in memory")
         gen = itertools.islice(gen, meta_batch.frames_per_batch)
@@ -452,7 +467,7 @@ class LoadVideoUpload:
         return calculate_file_hash(image_path)
 
     @classmethod
-    def VALIDATE_INPUTS(s, video, **kwargs):
+    def VALIDATE_INPUTS(s, video):
         if not folder_paths.exists_annotated_filepath(video):
             return "Invalid video file: {}".format(video)
         return True
@@ -501,7 +516,7 @@ class LoadVideoPath:
         return hash_path(video)
 
     @classmethod
-    def VALIDATE_INPUTS(s, video, **kwargs):
+    def VALIDATE_INPUTS(s, video):
         return validate_path(video, allow_none=True)
 
 class LoadVideoFFmpegUpload:
@@ -520,7 +535,7 @@ class LoadVideoFFmpegUpload:
                     "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
                     "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
                     "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
-                    "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": .001}),
+                    "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": .001, "widgetType": "VHSTIMESTAMP"}),
                     },
                 "optional": {
                     "meta_batch": ("VHS_BatchManager",),
@@ -554,7 +569,7 @@ class LoadVideoFFmpegUpload:
         return calculate_file_hash(image_path)
 
     @classmethod
-    def VALIDATE_INPUTS(s, video, **kwargs):
+    def VALIDATE_INPUTS(s, video):
         if not folder_paths.exists_annotated_filepath(video):
             return "Invalid video file: {}".format(video)
         return True
@@ -570,7 +585,7 @@ class LoadVideoFFmpegPath:
                 "custom_width": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
                 "custom_height": ("INT", {"default": 0, "min": 0, "max": DIMMAX, 'disable': 0}),
                 "frame_load_cap": ("INT", {"default": 0, "min": 0, "max": BIGMAX, "step": 1, "disable": 0}),
-                "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": .001}),
+                "start_time": ("FLOAT", {"default": 0, "min": 0, "max": BIGMAX, "step": .001, "widgetType": "VHSTIMESTAMP"}),
             },
             "optional": {
                 "meta_batch": ("VHS_BatchManager",),
@@ -607,7 +622,7 @@ class LoadVideoFFmpegPath:
         return hash_path(video)
 
     @classmethod
-    def VALIDATE_INPUTS(s, video, **kwargs):
+    def VALIDATE_INPUTS(s, video):
         return validate_path(video, allow_none=True)
 
 class LoadImagePath:
@@ -652,5 +667,5 @@ class LoadImagePath:
         return hash_path(image)
 
     @classmethod
-    def VALIDATE_INPUTS(s, image, **kwargs):
+    def VALIDATE_INPUTS(s, image):
         return validate_path(image, allow_none=True)

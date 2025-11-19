@@ -1,6 +1,7 @@
 from PIL import Image
 import time
 import io
+import struct
 from threading import Thread
 import torch.nn.functional as F
 import torch
@@ -12,29 +13,7 @@ serv = server.PromptServer.instance
 from .utils import hook
 
 rates_table = {'Mochi': 24//6, 'LTXV': 24//8, 'HunyuanVideo': 24//4,
-               'Cosmos1CV8x8x8': 24//8, 'Wan21': 16//4}
-
-#Temporarily add latent factors for wan
-from comfy import latent_formats
-if hasattr(latent_formats, 'Wan21') and getattr(latent_formats.Wan21, 'latent_rgb_factors', None) is None:
-    latent_formats.Wan21.latent_rgb_factors = [
-        [ 0.0249,  0.0919,  0.0217],
-        [-0.0689, -0.1311, -0.1009],
-        [ 0.0580,  0.0889,  0.0684],
-        [ 0.0284,  0.0126,  0.0123],
-        [-0.0590, -0.0480, -0.0154],
-        [-0.0542, -0.1147, -0.0697],
-        [ 0.0402,  0.1482,  0.0700],
-        [ 0.1137,  0.0913,  0.0875],
-        [-0.1317, -0.1886, -0.1243],
-        [ 0.0843,  0.0797,  0.0885],
-        [-0.0582, -0.0460, -0.0837],
-        [ 0.0929,  0.1385,  0.1145],
-        [-0.0501, -0.0680, -0.0382],
-        [ 0.0185,  0.0390,  0.0233],
-        [-0.2399, -0.3648, -0.2398],
-        [ 0.2037,  0.3279,  0.1723]]
-
+               'Cosmos1CV8x8x8': 24//8, 'Wan21': 16//4, 'Wan22': 24//4}
 
 class WrappedPreviewer(latent_preview.LatentPreviewer):
     def __init__(self, previewer, rate=8):
@@ -65,7 +44,7 @@ class WrappedPreviewer(latent_preview.LatentPreviewer):
             return None
         if self.first_preview:
             self.first_preview = False
-            serv.send_sync('VHS_latentpreview', {'length':num_images, 'rate': self.rate})
+            serv.send_sync('VHS_latentpreview', {'length':num_images, 'rate': self.rate, 'id': serv.last_node_id})
             self.last_time = new_time + 1/self.rate
         if self.c_index + num_previews > num_images:
             x0 = x0.roll(-self.c_index, 0)[:num_previews]
@@ -94,6 +73,7 @@ class WrappedPreviewer(latent_preview.LatentPreviewer):
             message = io.BytesIO()
             message.write((1).to_bytes(length=4, byteorder='big')*2)
             message.write(ind.to_bytes(length=4, byteorder='big'))
+            message.write(struct.pack('16p', serv.last_node_id.encode('ascii')))
             i.save(message, format="JPEG", quality=95, compress_level=1)
             #NOTE: send sync already uses call_soon_threadsafe
             serv.send_sync(server.BinaryEventTypes.PREVIEW_IMAGE,
@@ -110,7 +90,6 @@ class WrappedPreviewer(latent_preview.LatentPreviewer):
             latent_image = F.linear(x0.movedim(1, -1), self.latent_rgb_factors,
                                     bias=self.latent_rgb_factors_bias)
             return latent_image
-
 
 @hook(latent_preview, 'get_previewer')
 def get_latent_video_previewer(device, latent_format, *args, **kwargs):

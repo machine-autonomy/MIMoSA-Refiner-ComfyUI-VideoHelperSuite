@@ -55,6 +55,12 @@ class MultiInput(str):
 imageOrLatent = MultiInput("IMAGE", ["IMAGE", "LATENT"])
 floatOrInt = MultiInput("FLOAT", ["FLOAT", "INT"])
 
+class ContainsAll(dict):
+    def __contains__(self, other):
+        return True
+    def __getitem__(self, key):
+        return super().get(key, (None, {}))
+
 if "VHS_FORCE_FFMPEG_PATH" in os.environ:
     ffmpeg_path = os.environ.get("VHS_FORCE_FFMPEG_PATH")
 else:
@@ -283,6 +289,8 @@ def hash_path(path):
         return "input"
     if is_url(path):
         return "url"
+    if not os.path.isfile(path):
+        return "DNE"
     return calculate_file_hash(strip_path(path))
 
 
